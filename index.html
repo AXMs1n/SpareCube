@@ -4382,6 +4382,9 @@ async function ensureAiModelLoaded(){
   if (aiModelLoadPromise) return aiModelLoadPromise;
   aiModelStatus = "loading";
   aiModelLoadPromise = (async () => {
+    // 1) โมเดลอะไหล่ที่เทรนเอง (ONNX) — มาก่อนเสมอ
+    if (await loadPartsOnnx()) return true;
+    // 2) โมเดล TFJS ผ่าน manifest
     try {
       const manifestResp = await fetch(AI_MANIFEST_URL, { cache: "no-store" });
       if (!manifestResp.ok) throw new Error("no manifest");
@@ -4462,8 +4465,133 @@ function manifestErrIsMissing(err){
   return /no manifest|no active version/.test(String(err?.message || err));
 }
 
+/* ======================================================================
+   โมเดลอะไหล่ที่เทรนเอง — YOLOv8 ONNX (models/parts.onnx)
+   ใช้ก่อนโมเดลฟรีเสมอ ถ้าไฟล์ยังไม่ถูกอัปจะถอยไปใช้ COCO เอง
+   ====================================================================== */
+/* หาโมเดลได้ทั้ง 2 ตำแหน่ง: models/parts.onnx หรือ parts.onnx ที่ root */
+const AI_MODEL_CANDIDATES  = ["./models/parts.onnx", "./parts.onnx"];
+const AI_LABEL_CANDIDATES  = ["./models/labels.json", "./labels.json"];
+const AI_SIZE = 640, AI_CONF = 0.25, AI_NMS_IOU = 0.45;
+let aiOrtSession = null, ortScriptPromise = null;
+
+function loadOrtScript(){
+  if (window.ort) return Promise.resolve();
+  if (ortScriptPromise) return ortScriptPromise;
+  ortScriptPromise = new Promise((res, rej) => {
+    const s = document.createElement("script");
+    s.src = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/ort.min.js";
+    s.onload = () => res();
+    s.onerror = () => rej(new Error("ort load failed"));
+    document.head.appendChild(s);
+  });
+  return ortScriptPromise;
+}
+
+async function loadPartsOnnx(){
+  try {
+    aiModelStatus = "loading";
+    await loadOrtScript();
+    let mRes = null, mUrl = null;
+    for (const u of AI_MODEL_CANDIDATES){
+      const r = await fetch(u);
+      if (r.ok){ mRes = r; mUrl = u; break; }
+    }
+    if (!mRes) throw new Error("no parts.onnx");
+    let lRes = null;
+    for (const u of AI_LABEL_CANDIDATES){
+      const r = await fetch(u, { cache: "no-store" });
+      if (r.ok){ lRes = r; break; }
+    }
+    if (!lRes) throw new Error("no labels.json");
+    const labels = await lRes.json();
+    const buf = await mRes.arrayBuffer();
+    aiOrtSession = await ort.InferenceSession.create(buf, { executionProviders: ["wasm"] });
+    aiClassNames = labels.names || [];
+    aiModelConfig = {
+      mode: "yolo",
+      label: `โมเดลอะไหล่ (${aiClassNames.length} ชนิด)`,
+      topK: 4,
+      minConfidence: 0.35,
+    };
+    aiModelStatus = "ready";
+    return true;
+  } catch (e) {
+    aiOrtSession = null;
+    return false;   // ไม่มีไฟล์/โหลดไม่ได้ → ให้ตัวเรียกถอยไปใช้โมเดลฟรี
+  }
+}
+
+function aiLetterboxTensor(imgEl){
+  const c = document.createElement("canvas");
+  c.width = c.height = AI_SIZE;
+  const g = c.getContext("2d");
+  g.fillStyle = "#727272";
+  g.fillRect(0, 0, AI_SIZE, AI_SIZE);
+  const iw = imgEl.naturalWidth || imgEl.width || AI_SIZE;
+  const ih = imgEl.naturalHeight || imgEl.height || AI_SIZE;
+  const sc = Math.min(AI_SIZE / iw, AI_SIZE / ih);
+  g.drawImage(imgEl, Math.floor((AI_SIZE - iw * sc) / 2), Math.floor((AI_SIZE - ih * sc) / 2),
+              Math.round(iw * sc), Math.round(ih * sc));
+  const d = g.getImageData(0, 0, AI_SIZE, AI_SIZE).data;
+  const area = AI_SIZE * AI_SIZE;
+  const out = new Float32Array(3 * area);
+  for (let i = 0, p = 0; i < d.length; i += 4, p++){
+    out[p] = d[i] / 255;
+    out[p + area] = d[i + 1] / 255;
+    out[p + area * 2] = d[i + 2] / 255;
+  }
+  return new ort.Tensor("float32", out, [1, 3, AI_SIZE, AI_SIZE]);
+}
+
+function aiBoxIou(a, b){
+  const x1 = Math.max(a[0], b[0]), y1 = Math.max(a[1], b[1]);
+  const x2 = Math.min(a[2], b[2]), y2 = Math.min(a[3], b[3]);
+  const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+  const ua = (a[2]-a[0])*(a[3]-a[1]) + (b[2]-b[0])*(b[3]-b[1]) - inter;
+  return ua > 0 ? inter / ua : 0;
+}
+
+async function runYoloInference(imgEl){
+  const t = aiLetterboxTensor(imgEl);
+  const out = await aiOrtSession.run({ [aiOrtSession.inputNames[0]]: t });
+  const o = out[aiOrtSession.outputNames[0]];
+  const nc = o.dims[1] - 4, N = o.dims[2], data = o.data;
+  const boxes = [];
+  for (let a = 0; a < N; a++){
+    let best = 0, bi = -1;
+    for (let c = 0; c < nc; c++){
+      const v = data[(4 + c) * N + a];
+      if (v > best){ best = v; bi = c; }
+    }
+    if (best < AI_CONF) continue;
+    const cx = data[a], cy = data[N + a], w = data[2*N + a], h = data[3*N + a];
+    boxes.push({ cls: bi, conf: best, xyxy: [cx-w/2, cy-h/2, cx+w/2, cy+h/2] });
+  }
+  boxes.sort((a, b) => b.conf - a.conf);
+  const keep = [];
+  for (const b of boxes){
+    if (keep.every(k => k.cls !== b.cls || aiBoxIou(k.xyxy, b.xyxy) < AI_NMS_IOU)) keep.push(b);
+  }
+  const merged = new Map();
+  keep.forEach(b => {
+    const name = aiClassNames[b.cls] || ("คลาส " + b.cls);
+    const pct = b.conf * 100;
+    if (pct > (merged.get(name) || 0)) merged.set(name, pct);
+  });
+  return [...merged.entries()]
+    .map(([name, pct]) => ({ name, pct }))
+    .sort((a, b) => b.pct - a.pct)
+    .slice(0, aiModelConfig.topK);
+}
+
 async function runAiInference(imgEl){
   const cfg = aiModelConfig;
+
+  // โมเดลอะไหล่ (YOLOv8 ONNX)
+  if (cfg && cfg.mode === "yolo") {
+    return await runYoloInference(imgEl);
+  }
 
   // โหมดโมเดลฟรี: ตรวจจับวัตถุ (คืนกล่อง + ชื่อ)
   if (cfg && cfg.mode === "detect") {
@@ -4646,7 +4774,9 @@ function renderAiScanBody(){
       </div>
       ${aiModelStatus === "unconfigured" ? `<div class="ai-low-conf">⚠️ ยังไม่ได้ตั้งค่าโมเดล AI (ไม่พบ models/manifest.json)</div>` : ""}
       ${aiModelStatus === "loading" ? `<div class="ai-hint-free"><i class="ti ti-loader"></i> กำลังเตรียมโมเดล… ครั้งแรกอาจใช้ 10–20 วิ</div>` : ""}
-      ${aiModelStatus === "fallback" ? `<div class="ai-hint-free"><i class="ti ti-info-circle"></i> โหมดทดลอง — ใช้โมเดลฟรี 80 ชนิด (ยังไม่ใช่โมเดลอะไหล่)</div>` : ""}
+      ${(aiModelStatus === "ready" && aiModelConfig?.mode === "yolo")
+        ? `<div class="ai-hint-free"><i class="ti ti-check"></i> ใช้โมเดลอะไหล่: ${esc(aiClassNames.join(" · "))}</div>` : ""}
+      ${aiModelStatus === "fallback" ? `<div class="ai-hint-free"><i class="ti ti-info-circle"></i> โมเดลอะไหล่ยังไม่ถูกอัป — ใช้โมเดลฟรี 80 ชนิดไปก่อน</div>` : ""}
       ${aiModelStatus === "error" ? `<div class="ai-low-conf">⚠️ โหลดโมเดลไม่สำเร็จ — ตรวจเน็ตแล้วลองกด “ถ่ายรูป” อีกครั้ง</div>` : ""}
       <div class="ai-scan-controls">
         <button class="btn btn-ai-capture" id="btnAiCapture"><i class="ti ti-camera"></i> ถ่ายรูป</button>

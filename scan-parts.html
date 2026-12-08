@@ -82,8 +82,8 @@
 <script>
 (() => {
 "use strict";
-const MODEL_URL = "models/parts.onnx";
-const LABELS_URL = "models/labels.json";
+const MODEL_CANDIDATES  = ["models/parts.onnx", "parts.onnx"];
+const LABEL_CANDIDATES  = ["models/labels.json", "labels.json"];
 const SIZE = 640, CONF = 0.25, IOU_NMS = 0.45;
 
 const $ = id => document.getElementById(id);
@@ -104,8 +104,12 @@ async function ensureModel(){
   let n = 0;
   const timer = setInterval(() => { setStatus(`กำลังเตรียมโมเดล… ${++n} วิ`); }, 1000);
   try {
-    const [mRes, lRes] = await Promise.all([fetch(MODEL_URL), fetch(LABELS_URL)]);
-    if (!mRes.ok) throw new Error(`โหลด ${MODEL_URL} ไม่ได้ (${mRes.status})`);
+    let mRes = null;
+    for (const u of MODEL_CANDIDATES){ const r = await fetch(u); if (r.ok){ mRes = r; break; } }
+    if (!mRes) throw new Error("ไม่พบไฟล์โมเดล (parts.onnx)");
+    let lRes = null;
+    for (const u of LABEL_CANDIDATES){ const r = await fetch(u); if (r.ok){ lRes = r; break; } }
+    if (!lRes) throw new Error("ไม่พบไฟล์ labels.json");
     names = (await lRes.json()).names || [];
     const buf = await mRes.arrayBuffer();
     session = await ort.InferenceSession.create(buf, { executionProviders: ["wasm"] });
