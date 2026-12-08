@@ -428,6 +428,60 @@
     border:1px solid rgba(45,212,191,.35); border-radius:10px; padding:8px 11px;
   }
   .ai-hint-free i{ font-size:14px; }
+
+  /* ---------- แถบสถานะสไตล์ HUD (ไม่ลิสต์ชื่อคลาส) ---------- */
+  .ai-hud{
+    position:relative; overflow:hidden; margin:10px 0 0;
+    display:flex; align-items:center; gap:9px;
+    padding:9px 12px; border-radius:10px;
+    background:linear-gradient(90deg, rgba(45,212,191,.10), rgba(59,130,246,.06) 60%, transparent);
+    border:1px solid rgba(45,212,191,.30);
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  .ai-hud::after{                      /* เส้นสแกนวิ่งผ่าน */
+    content:""; position:absolute; top:0; bottom:0; width:38%;
+    background:linear-gradient(90deg, transparent, rgba(94,234,212,.16), transparent);
+    animation:aiHudSweep 3.2s cubic-bezier(.45,0,.55,1) infinite;
+    pointer-events:none;
+  }
+  @keyframes aiHudSweep{ 0%{ transform:translateX(-120%); } 100%{ transform:translateX(340%); } }
+  .ai-hud .dot{
+    width:7px; height:7px; border-radius:50%; flex:0 0 auto;
+    background:#2DD4BF; box-shadow:0 0 0 0 rgba(45,212,191,.7);
+    animation:aiHudPulse 1.9s ease-out infinite;
+  }
+  @keyframes aiHudPulse{
+    0%{ box-shadow:0 0 0 0 rgba(45,212,191,.55); }
+    70%{ box-shadow:0 0 0 7px rgba(45,212,191,0); }
+    100%{ box-shadow:0 0 0 0 rgba(45,212,191,0); }
+  }
+  .ai-hud .lbl{
+    font-size:10.5px; font-weight:700; letter-spacing:.14em; color:#5EEAD4;
+    white-space:nowrap; flex:0 0 auto;
+  }
+  .ai-hud .sep{ width:1px; height:12px; background:rgba(94,234,212,.35); flex:0 0 auto; }
+  .ai-hud .meta{
+    font-size:10.5px; letter-spacing:.05em; color:#9FB4BF; white-space:nowrap;
+    overflow:hidden; text-overflow:ellipsis; min-width:0; flex:0 1 auto;
+  }
+  .ai-hud .bars{ margin-left:auto; display:flex; align-items:flex-end; gap:2px; flex:0 0 auto; }
+  .ai-hud .bars i{
+    display:block; width:2.5px; background:#2DD4BF; border-radius:1px; opacity:.75;
+    animation:aiHudBars 1.15s ease-in-out infinite;
+  }
+  .ai-hud .bars i:nth-child(1){ height:6px;  animation-delay:0s; }
+  .ai-hud .bars i:nth-child(2){ height:10px; animation-delay:.14s; }
+  .ai-hud .bars i:nth-child(3){ height:7px;  animation-delay:.28s; }
+  .ai-hud .bars i:nth-child(4){ height:12px; animation-delay:.42s; }
+  @keyframes aiHudBars{ 0%,100%{ transform:scaleY(.45); } 50%{ transform:scaleY(1); } }
+  .ai-hud.warn{ border-color:rgba(245,158,11,.35);
+    background:linear-gradient(90deg, rgba(245,158,11,.10), transparent); }
+  .ai-hud.warn .dot{ background:#F59E0B; }
+  .ai-hud.warn .lbl{ color:#F5C98A; }
+  .ai-hud.warn .bars i{ background:#F59E0B; }
+  @media (prefers-reduced-motion: reduce){
+    .ai-hud::after, .ai-hud .dot, .ai-hud .bars i{ animation:none !important; }
+  }
   #aiScanOverlay{
     position:fixed; inset:0; z-index:210;
     background:rgba(8,9,11,0);
@@ -4367,7 +4421,7 @@ function showConfirm(opts){
    - รองรับทั้งกล้อง (live preview + วงไกด์) และเลือกไฟล์จากเครื่อง
    ====================================================== */
 const AI_MANIFEST_URL = "./models/manifest.json";
-let aiModel = null, aiClassNames = null, aiModelConfig = null;
+let aiModel = null, aiClassNames = [], aiModelConfig = null;
 let aiModelStatus = "idle"; // idle | loading | ready | error | unconfigured
 let aiModelLoadPromise = null;
 
@@ -4693,6 +4747,27 @@ function openAiScan(onPick){
   overlay.classList.add("open");
   renderAiScanBody();
   startAiCamera();   // เปิดกล้องทันที — ไม่โหลดโมเดลตอนเปิด (กันแอปค้าง/จอดำ)
+  primeAiLabels();   // ดึงแค่ชื่อคลาส (ไฟล์เล็ก) ให้แถบ HUD ขึ้นทันที
+}
+
+/* อ่าน labels.json อย่างเดียว (ไม่กี่ร้อยไบต์) — ไม่แตะโมเดล 12 MB */
+let aiLabelsPrimed = false;
+async function primeAiLabels(){
+  if (aiLabelsPrimed || (aiClassNames || []).length) return;
+  for (const u of AI_LABEL_CANDIDATES){
+    try {
+      const r = await fetch(u, { cache: "no-store" });
+      if (!r.ok) continue;
+      const j = await r.json();
+      const names = j.names || [];
+      aiClassNames = Array.isArray(names) ? names
+        : Object.keys(names).sort((a,b)=>Number(a)-Number(b)).map(k => names[k]);
+      aiClassColors = j.colors || {};
+      aiLabelsPrimed = true;
+      if (aiScanStage === "camera") renderAiScanBody();
+      return;
+    } catch {}
+  }
 }
 
 function closeAiScan(){
@@ -4823,9 +4898,21 @@ function renderAiScanBody(){
       </div>
       ${aiModelStatus === "unconfigured" ? `<div class="ai-low-conf">⚠️ ยังไม่ได้ตั้งค่าโมเดล AI (ไม่พบ models/manifest.json)</div>` : ""}
       ${aiModelStatus === "loading" ? `<div class="ai-hint-free"><i class="ti ti-loader"></i> กำลังเตรียมโมเดล… ครั้งแรกอาจใช้ 10–20 วิ</div>` : ""}
-      ${(aiModelStatus === "ready" && aiModelConfig?.mode === "yolo")
-        ? `<div class="ai-hint-free"><i class="ti ti-check"></i> ใช้โมเดลอะไหล่: ${esc(aiClassNames.join(" · "))}</div>` : ""}
-      ${aiModelStatus === "fallback" ? `<div class="ai-hint-free"><i class="ti ti-info-circle"></i> โมเดลอะไหล่ยังไม่ถูกอัป — ใช้โมเดลฟรี 80 ชนิดไปก่อน</div>` : ""}
+      ${((aiModelStatus === "ready" && aiModelConfig?.mode === "yolo") || (aiClassNames || []).length)
+        ? `<div class="ai-hud">
+             <span class="dot"></span>
+             <span class="lbl">NEURAL CORE ONLINE</span>
+             <span class="sep"></span>
+             <span class="meta">${aiClassNames.length} CLASS · ONNX · 640px</span>
+             <span class="bars"><i></i><i></i><i></i><i></i></span>
+           </div>` : ""}
+      ${aiModelStatus === "fallback" ? `<div class="ai-hud warn">
+             <span class="dot"></span>
+             <span class="lbl">FALLBACK MODE</span>
+             <span class="sep"></span>
+             <span class="meta">FREE MODEL · 80 CLASS</span>
+             <span class="bars"><i></i><i></i><i></i><i></i></span>
+           </div>` : ""}
       ${aiModelStatus === "error" ? `<div class="ai-low-conf">⚠️ โหลดโมเดลไม่สำเร็จ — ตรวจเน็ตแล้วลองกด “ถ่ายรูป” อีกครั้ง</div>` : ""}
       <div class="ai-scan-controls">
         <button class="btn btn-ai-capture" id="btnAiCapture"><i class="ti ti-camera"></i> ถ่ายรูป</button>
