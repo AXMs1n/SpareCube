@@ -267,8 +267,11 @@
   a{color:var(--accent);}
   .login-screen{
     min-height:100vh;
+    min-height:100dvh;            /* กันแถบ URL มือถือกินพื้นที่ */
     position:relative;
-    overflow:hidden;
+    overflow-x:hidden;
+    overflow-y:auto;             /* เดิม overflow:hidden → เลื่อนไม่ได้ ปุ่มล่างถูกตัด */
+    -webkit-overflow-scrolling:touch;
     background:
       radial-gradient(circle at 50% 0%, rgba(45,212,191,0.13), transparent 55%),
       radial-gradient(circle at 90% 85%, rgba(124,58,237,0.08), transparent 50%),
@@ -6011,7 +6014,7 @@ function renderNoAccess(){
   const email = (authUser && authUser.email) || "-";
   return `
     <div class="login-screen">
-    <div class="wrap" style="max-width:430px;padding-top:64px;position:relative;">
+    <div class="wrap" style="max-width:430px;padding:clamp(18px,6svh,56px) 16px calc(30px + env(safe-area-inset-bottom));position:relative;">
       <div style="text-align:center;margin-bottom:22px;">
         <div style="width:64px;height:64px;margin:0 auto 14px;border-radius:50%;background:var(--warnDim);color:var(--warn);display:flex;align-items:center;justify-content:center;font-size:28px;">
           <i class="ti ti-lock-access" aria-hidden="true"></i>
