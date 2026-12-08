@@ -4,7 +4,13 @@
   "INTERMEDIATE BUSHING[I175-0500438]",
   "PI2098"
  ],
+ "colors": {
+  "3UG4512-2AR20": "#22C55E",
+  "INTERMEDIATE BUSHING[I175-0500438]": "#60A5FA",
+  "PI2098": "#F59E0B"
+ },
  "imgsz": 640,
- "model": "yolov8n-detect",
- "trained": "2026-12-05"
+ "opset": 12,
+ "trained": "2026-12-05",
+ "run": "test_v1"
 }

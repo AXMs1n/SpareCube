@@ -461,6 +461,7 @@
     width:100%; height:100%; object-fit:cover; display:block;
   }
   .ai-scan-guide{ position:absolute; inset:0; pointer-events:none; }
+  .ai-scan-stage canvas.ai-result-canvas{ object-fit:contain; background:#0a0c0e; }
   .ai-scan-guide circle{ fill:none; stroke:rgba(45,212,191,.85); stroke-width:2.5; stroke-dasharray:10 8; animation:aiGuideSpin 10s linear infinite; }
   @keyframes aiGuideSpin{ to{ stroke-dashoffset:-500; } }
   .ai-scan-hint{
@@ -4474,6 +4475,21 @@ const AI_MODEL_CANDIDATES  = ["./models/parts.onnx", "./parts.onnx"];
 const AI_LABEL_CANDIDATES  = ["./models/labels.json", "./labels.json"];
 const AI_SIZE = 640, AI_CONF = 0.25, AI_NMS_IOU = 0.45;
 let aiOrtSession = null, ortScriptPromise = null;
+let aiScanBoxes = [];        // กล่องของผลลัพธ์ปัจจุบัน (พิกัดภาพจริง)
+let aiClassColors = {};      // สีที่กำหนดเองจาก labels.json (ถ้ามี)
+
+/* สีประจำคลาส — เรียงตาม index ของคลาส (คงที่ทุกครั้ง) */
+const AI_PALETTE = ["#22C55E", "#60A5FA", "#F59E0B", "#F472B6", "#A78BFA", "#2DD4BF", "#FB7185", "#FACC15"];
+function aiColorFor(cls){
+  const name = aiClassNames[cls] || "";
+  if (aiClassColors[name]) return aiClassColors[name];
+  return AI_PALETTE[cls % AI_PALETTE.length];
+}
+function aiTextOn(hex){
+  const h = hex.replace("#", "");
+  const r = parseInt(h.slice(0,2),16), g = parseInt(h.slice(2,4),16), b = parseInt(h.slice(4,6),16);
+  return (0.299*r + 0.587*g + 0.114*b) > 150 ? "#0B1116" : "#FFFFFF";
+}
 
 function loadOrtScript(){
   if (window.ort) return Promise.resolve();
@@ -4492,10 +4508,22 @@ async function loadPartsOnnx(){
   try {
     aiModelStatus = "loading";
     await loadOrtScript();
-    let mRes = null, mUrl = null;
-    for (const u of AI_MODEL_CANDIDATES){
+    /* 1) ถ้ามี model.json → ใช้เป็นตัวชี้ (เปลี่ยนโมเดลในอนาคตไม่ต้องแก้ HTML)
+          { "model": "parts_v2.onnx", "labels": [...], "colors": {"ชื่อคลาส":"#fff"} } */
+    let cfg = null, baseDir = "./";
+    for (const u of ["./models/model.json", "./model.json"]){
+      try {
+        const r = await fetch(u, { cache: "no-store" });
+        if (r.ok){ cfg = await r.json(); baseDir = u.replace(/model\.json$/, ""); break; }
+      } catch {}
+    }
+    let mRes = null;
+    const modelPaths = cfg && cfg.model
+      ? [baseDir + cfg.model, ...AI_MODEL_CANDIDATES]
+      : AI_MODEL_CANDIDATES;
+    for (const u of modelPaths){
       const r = await fetch(u);
-      if (r.ok){ mRes = r; mUrl = u; break; }
+      if (r.ok){ mRes = r; break; }
     }
     if (!mRes) throw new Error("no parts.onnx");
     let lRes = null;
@@ -4503,11 +4531,14 @@ async function loadPartsOnnx(){
       const r = await fetch(u, { cache: "no-store" });
       if (r.ok){ lRes = r; break; }
     }
-    if (!lRes) throw new Error("no labels.json");
-    const labels = await lRes.json();
+    if (!lRes && !(cfg && cfg.labels)) throw new Error("no labels.json");
+    const labels = lRes ? await lRes.json() : {};
     const buf = await mRes.arrayBuffer();
     aiOrtSession = await ort.InferenceSession.create(buf, { executionProviders: ["wasm"] });
-    aiClassNames = labels.names || [];
+    const names = labels.names || (cfg && cfg.labels) || [];
+    aiClassNames = Array.isArray(names) ? names
+      : Object.keys(names).sort((a,b)=>Number(a)-Number(b)).map(k => names[k]);
+    aiClassColors = labels.colors || (cfg && cfg.colors) || {};
     aiModelConfig = {
       mode: "yolo",
       label: `โมเดลอะไหล่ (${aiClassNames.length} ชนิด)`,
@@ -4522,7 +4553,7 @@ async function loadPartsOnnx(){
   }
 }
 
-function aiLetterboxTensor(imgEl){
+function aiLetterbox(imgEl){
   const c = document.createElement("canvas");
   c.width = c.height = AI_SIZE;
   const g = c.getContext("2d");
@@ -4531,8 +4562,8 @@ function aiLetterboxTensor(imgEl){
   const iw = imgEl.naturalWidth || imgEl.width || AI_SIZE;
   const ih = imgEl.naturalHeight || imgEl.height || AI_SIZE;
   const sc = Math.min(AI_SIZE / iw, AI_SIZE / ih);
-  g.drawImage(imgEl, Math.floor((AI_SIZE - iw * sc) / 2), Math.floor((AI_SIZE - ih * sc) / 2),
-              Math.round(iw * sc), Math.round(ih * sc));
+  const px = Math.floor((AI_SIZE - iw * sc) / 2), py = Math.floor((AI_SIZE - ih * sc) / 2);
+  g.drawImage(imgEl, px, py, Math.round(iw * sc), Math.round(ih * sc));
   const d = g.getImageData(0, 0, AI_SIZE, AI_SIZE).data;
   const area = AI_SIZE * AI_SIZE;
   const out = new Float32Array(3 * area);
@@ -4541,7 +4572,8 @@ function aiLetterboxTensor(imgEl){
     out[p + area] = d[i + 1] / 255;
     out[p + area * 2] = d[i + 2] / 255;
   }
-  return new ort.Tensor("float32", out, [1, 3, AI_SIZE, AI_SIZE]);
+  return { tensor: new ort.Tensor("float32", out, [1, 3, AI_SIZE, AI_SIZE]),
+           scale: sc, padX: px, padY: py, iw, ih };
 }
 
 function aiBoxIou(a, b){
@@ -4553,8 +4585,8 @@ function aiBoxIou(a, b){
 }
 
 async function runYoloInference(imgEl){
-  const t = aiLetterboxTensor(imgEl);
-  const out = await aiOrtSession.run({ [aiOrtSession.inputNames[0]]: t });
+  const lb = aiLetterbox(imgEl);
+  const out = await aiOrtSession.run({ [aiOrtSession.inputNames[0]]: lb.tensor });
   const o = out[aiOrtSession.outputNames[0]];
   const nc = o.dims[1] - 4, N = o.dims[2], data = o.data;
   const boxes = [];
@@ -4566,13 +4598,30 @@ async function runYoloInference(imgEl){
     }
     if (best < AI_CONF) continue;
     const cx = data[a], cy = data[N + a], w = data[2*N + a], h = data[3*N + a];
-    boxes.push({ cls: bi, conf: best, xyxy: [cx-w/2, cy-h/2, cx+w/2, cy+h/2] });
+    // ย้อน letterbox → พิกัดภาพจริง (สำหรับวาดกรอบ)
+    boxes.push({ cls: bi, conf: best, xyxy: [
+      (cx - w/2 - lb.padX) / lb.scale,
+      (cy - h/2 - lb.padY) / lb.scale,
+      (cx + w/2 - lb.padX) / lb.scale,
+      (cy + h/2 - lb.padY) / lb.scale,
+    ]});
   }
   boxes.sort((a, b) => b.conf - a.conf);
   const keep = [];
   for (const b of boxes){
     if (keep.every(k => k.cls !== b.cls || aiBoxIou(k.xyxy, b.xyxy) < AI_NMS_IOU)) keep.push(b);
   }
+  // เก็บกล่อง (สูงสุด 12) พร้อมชื่อ+สี ไว้ให้หน้าผลลัพธ์วาด
+  aiScanBoxes = keep.slice(0, 12).map(b => ({
+    name: aiClassNames[b.cls] || ("คลาส " + b.cls),
+    cls: b.cls, pct: b.conf * 100, color: aiColorFor(b.cls),
+    x1: Math.max(0, b.xyxy[0]), y1: Math.max(0, b.xyxy[1]),
+    x2: Math.min(lb.iw, b.xyxy[2]), y2: Math.min(lb.ih, b.xyxy[3]),
+    w: Math.min(lb.iw, b.xyxy[2]) - Math.max(0, b.xyxy[0]),
+    h: Math.min(lb.ih, b.xyxy[3]) - Math.max(0, b.xyxy[1]),
+    imgW: lb.iw, imgH: lb.ih,
+  }));
+
   const merged = new Map();
   keep.forEach(b => {
     const name = aiClassNames[b.cls] || ("คลาส " + b.cls);
@@ -4805,7 +4854,7 @@ function renderAiScanBody(){
     const circumference = 2 * Math.PI * 25;
     const offset = top ? circumference - (top.pct / 100) * circumference : circumference;
     stageHtml = `
-      <div class="ai-scan-stage"><img src="${aiScanImageSrc}"></div>
+      <div class="ai-scan-stage"><canvas id="aiResultCanvas" class="ai-result-canvas"></canvas></div>
       ${top ? `
         <div class="ai-result">
           <div class="ai-result-top">
@@ -4823,12 +4872,15 @@ function renderAiScanBody(){
           </div>
           ${aiScanResults.length > 1 ? `
             <div class="ai-result-list">
-              ${aiScanResults.map(r => `
+              ${aiScanResults.map(r => {
+                const col = (aiScanBoxes.find(b => b.name === r.name) || {}).color || "var(--accent)";
+                return `
                 <div class="ai-result-row">
-                  <span class="name">${esc(r.name)}</span>
-                  <span class="bar"><div style="width:${r.pct.toFixed(1)}%"></div></span>
+                  <span class="name" style="color:${col}">${esc(r.name)}</span>
+                  <span class="bar"><div style="width:${r.pct.toFixed(1)}%;background:${col}"></div></span>
                   <span class="val">${r.pct.toFixed(0)}%</span>
-                </div>`).join("")}
+                </div>`;
+              }).join("")}
             </div>` : ""}
           ${lowConf ? `<div class="ai-low-conf">ความมั่นใจค่อนข้างต่ำ ลองถ่ายใหม่ให้ชัดขึ้น หรือเลือกชื่อเองก็ได้</div>` : ""}
           <div class="ai-result-actions">
@@ -4843,10 +4895,67 @@ function renderAiScanBody(){
 
   body.innerHTML = stageHtml;
   wireAiScanBodyEvents();
+  if (aiScanStage === "result") paintAiResultCanvas();
   if (aiScanStage === "camera" && aiScanStream) {
     const video = document.getElementById("aiScanVideo");
     if (video) video.srcObject = aiScanStream;
   }
+}
+
+/* วาดรูป + กรอบสีแยกตามคลาส + ป้ายชื่อสีเดียวกับกรอบ */
+function paintAiResultCanvas(){
+  const cv = document.getElementById("aiResultCanvas");
+  if (!cv || !aiScanImageSrc) return;
+  const img = new Image();
+  img.onload = () => {
+    cv.width = img.naturalWidth;
+    cv.height = img.naturalHeight;
+    const g = cv.getContext("2d");
+    g.drawImage(img, 0, 0);
+
+    const W = img.naturalWidth, H = img.naturalHeight;
+    const lw = Math.max(2, Math.round(W / 220));
+    const fs = Math.max(13, Math.round(W / 30));
+    g.lineWidth = lw;
+    g.font = `700 ${fs}px system-ui, -apple-system, 'Prompt', sans-serif`;
+    g.textBaseline = "top";
+
+    for (const b of aiScanBoxes){
+      if (!b.imgW || !b.imgH) continue;
+      // สเกลพิกัดจากภาพจริง → canvas (กรณีโหลดรูปย่อ/ขยาย)
+      const sx = W / b.imgW, sy = H / b.imgH;
+      const x = b.x1 * sx, y = b.y1 * sy, w = b.w * sx, h = b.h * sy;
+
+      g.strokeStyle = b.color;
+      g.lineWidth = lw;
+      g.strokeRect(x, y, w, h);
+
+      const padX = fs * 0.4, bh = fs * 1.45;
+      const maxTextW = W - lw * 2 - padX * 2;
+      let label = `${b.name} ${Math.round(b.pct)}%`;
+      if (g.measureText(label).width > maxTextW){          // ชื่อยาวเกิน → ตัดด้วย …
+        let nm = b.name;
+        while (nm.length > 4 && g.measureText(nm + "… " + Math.round(b.pct) + "%").width > maxTextW){
+          nm = nm.slice(0, -1);
+        }
+        label = nm + "… " + Math.round(b.pct) + "%";
+      }
+      const tw = g.measureText(label).width;
+      const chipW = tw + padX * 2;
+      const chipX = Math.max(lw, Math.min(x, W - chipW - lw));   // กันล้นขอบขวา
+      const ly = Math.max(0, y - bh);
+      g.fillStyle = b.color;
+      g.fillRect(chipX, ly, chipW, bh);
+      g.fillStyle = aiTextOn(b.color);
+      g.save();
+      g.beginPath();
+      g.rect(chipX, ly, chipW, bh);
+      g.clip();
+      g.fillText(label, chipX + padX, ly + fs * 0.22);
+      g.restore();
+    }
+  };
+  img.src = aiScanImageSrc;
 }
 
 function wireAiScanBodyEvents(){ /* ใช้ event delegation บน overlay แทน (กันหลุดหลัง re-render) */ }
