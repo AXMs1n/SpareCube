@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>SpareCube Scan — โมเดลอะไหล่</title>
+<meta name="theme-color" content="#0B1116">
+<style>
+  :root{ --bg:#0B1116; --panel:#121B22; --line:#1E2A33; --ink:#E6F1F5; --mut:#8FA6B2;
+         --acc:#2DD4BF; --ok:#22C55E; --warn:#F59E0B; --bad:#EF4444; }
+  *{ box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body{ margin:0; height:100%; background:var(--bg); color:var(--ink);
+    font-family:system-ui,-apple-system,'Prompt',sans-serif; overscroll-behavior:none; }
+  .wrap{ max-width:560px; margin:0 auto; padding:14px 14px calc(20px + env(safe-area-inset-bottom)); }
+  .hd{ display:flex; align-items:center; gap:10px; margin-bottom:12px; }
+  .hd img{ width:34px; height:34px; }
+  .hd h1{ font-size:16px; margin:0; letter-spacing:.02em; }
+  .hd p{ margin:2px 0 0; font-size:11px; color:var(--mut); }
+
+  .stage{ position:relative; width:100%; aspect-ratio:4/3; background:#000; border-radius:16px;
+          overflow:hidden; border:1px solid var(--line); }
+  .stage video, .stage canvas{ position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
+  .stage canvas{ pointer-events:none; }
+  .ph{ position:absolute; inset:0; display:grid; place-items:center; text-align:center; padding:20px;
+       color:var(--mut); font-size:12.5px; line-height:1.6; }
+  .ph b{ color:var(--ink); display:block; font-size:14px; margin-bottom:6px; }
+
+  .row{ display:flex; gap:8px; margin-top:12px; }
+  button{ flex:1; border:1px solid var(--line); background:var(--panel); color:var(--ink);
+          border-radius:13px; padding:13px 10px; font-size:13px; font-weight:600;
+          display:flex; align-items:center; justify-content:center; gap:7px;
+          font-family:inherit; }
+  button.primary{ background:linear-gradient(180deg,#3BE0CE,#14B8A6); color:#052B27; border-color:#2DD4BF; }
+  button:disabled{ opacity:.45; }
+
+  .status{ margin-top:12px; font-size:12.5px; color:var(--mut); min-height:18px; text-align:center; }
+  .status.err{ color:#FCA5A5; }
+
+  .res{ margin-top:12px; display:grid; gap:8px; }
+  .item{ display:flex; align-items:center; gap:10px; background:var(--panel); border:1px solid var(--line);
+         border-radius:13px; padding:11px 13px; }
+  .item .nm{ flex:1; font-size:13px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .item .pc{ font-variant-numeric:tabular-nums; font-size:13px; font-weight:700; }
+  .item.ok{ border-color:#14532D; background:#0C1F16; } .item.ok .pc{ color:var(--ok); }
+  .item.md{ border-color:#4A3410; background:#1D1508; } .item.md .pc{ color:var(--warn); }
+  .item.lo{ border-color:#3A1A1A; background:#180D0D; } .item.lo .pc{ color:var(--bad); }
+  .empty{ text-align:center; color:var(--mut); font-size:12.5px; padding:10px 0; }
+  .legend{ margin-top:14px; font-size:11px; color:var(--mut); text-align:center; line-height:1.7; }
+  .dot{ display:inline-block; width:7px; height:7px; border-radius:50%; margin:0 4px 0 10px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hd">
+    <img src="logo-mark.png" alt="" onerror="this.style.display='none'">
+    <div><h1>SpareCube Scan</h1><p>โมเดลอะไหล่ 3 ชนิด · รันในเบราว์เซอร์</p></div>
+  </div>
+
+  <div class="stage" id="stage">
+    <video id="vid" playsinline muted autoplay></video>
+    <canvas id="cv" width="640" height="480"></canvas>
+    <div class="ph" id="ph"><div><b>ยังไม่เปิดกล้อง</b>กด “เปิดกล้อง” หรือ “เลือกรูป” ด้านล่าง</div></div>
+  </div>
+
+  <div class="row">
+    <button id="btnCam">📷 กล้อง</button>
+    <button id="btnShot" class="primary">⭕ ถ่าย</button>
+    <button id="btnPick">🖼 เลือกรูป</button>
+  </div>
+
+  <div class="status" id="status"></div>
+  <div class="res" id="res"></div>
+
+  <div class="legend">
+    <span class="dot" style="background:var(--ok)"></span>มั่นใจ ≥ 75%
+    <span class="dot" style="background:var(--warn)"></span>50–74%
+    <span class="dot" style="background:var(--bad)"></span>&lt; 50%
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/ort.min.js"></script>
+<script>
+(() => {
+"use strict";
+const MODEL_URL = "models/parts.onnx";
+const LABELS_URL = "models/labels.json";
+const SIZE = 640, CONF = 0.25, IOU_NMS = 0.45;
+
+const $ = id => document.getElementById(id);
+const vid = $("vid"), cv = $("cv"), ctx = cv.getContext("2d");
+const ph = $("ph"), statusEl = $("status"), resEl = $("res");
+
+let session = null, names = [], stream = null, busy = false;
+
+function setStatus(t, isErr){
+  statusEl.textContent = t || "";
+  statusEl.classList.toggle("err", !!isErr);
+}
+
+/* ---------- โหลดโมเดล (ครั้งเดียว) ---------- */
+async function ensureModel(){
+  if (session) return session;
+  const t0 = performance.now();
+  let n = 0;
+  const timer = setInterval(() => { setStatus(`กำลังเตรียมโมเดล… ${++n} วิ`); }, 1000);
+  try {
+    const [mRes, lRes] = await Promise.all([fetch(MODEL_URL), fetch(LABELS_URL)]);
+    if (!mRes.ok) throw new Error(`โหลด ${MODEL_URL} ไม่ได้ (${mRes.status})`);
+    names = (await lRes.json()).names || [];
+    const buf = await mRes.arrayBuffer();
+    session = await ort.InferenceSession.create(buf, { executionProviders: ["wasm"] });
+    setStatus(`โมเดลพร้อม (${((performance.now()-t0)/1000).toFixed(1)} วิ)`);
+    return session;
+  } catch (e) {
+    setStatus("โหลดโมเดลไม่สำเร็จ: " + e.message, true);
+    throw e;
+  } finally {
+    clearInterval(timer);
+  }
+}
+
+/* ---------- กล้อง ---------- */
+async function openCam(){
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false
+    });
+    vid.srcObject = stream;
+    await vid.play();
+    ph.style.display = "none";
+    cv.style.display = "none";
+    setStatus("กล้องพร้อม — ยื่นอะไหล่ให้อยู่ในกรอบ");
+  } catch (e) {
+    ph.style.display = "grid";
+    ph.innerHTML = `<div><b>เปิดกล้องไม่ได้ (${e.name || "error"})</b>
+      ต้องเปิดผ่าน https หรือ localhost · หรือกด “เลือกรูป” แทน</div>`;
+    setStatus("");
+  }
+}
+
+/* ---------- ตัวเลือกไฟล์ (สร้างใหม่ทุกครั้ง) ---------- */
+function pickImage(fromCamera){
+  const inp = document.createElement("input");
+  inp.type = "file"; inp.accept = "image/*";
+  if (fromCamera) inp.capture = "environment";
+  inp.style.display = "none";
+  inp.onchange = () => {
+    const f = inp.files && inp.files[0];
+    if (f) runFile(f);
+    inp.remove();
+  };
+  document.body.appendChild(inp);
+  inp.click();
+}
+
+/* ---------- ภาพ → tensor (letterbox) ---------- */
+function letterbox(img){
+  const c = document.createElement("canvas");
+  c.width = c.height = SIZE;
+  const g = c.getContext("2d");
+  g.fillStyle = "#727272"; g.fillRect(0, 0, SIZE, SIZE);
+  const s = Math.min(SIZE / img.width, SIZE / img.height);
+  const w = Math.round(img.width * s), h = Math.round(img.height * s);
+  const px = Math.floor((SIZE - w) / 2), py = Math.floor((SIZE - h) / 2);
+  g.drawImage(img, px, py, w, h);
+  return { canvas: c, scale: s, padX: px, padY: py };
+}
+
+function toTensor(canvas){
+  const d = canvas.getContext("2d").getImageData(0, 0, SIZE, SIZE).data;
+  const out = new Float32Array(3 * SIZE * SIZE);
+  const area = SIZE * SIZE;
+  for (let i = 0, p = 0; i < d.length; i += 4, p++){
+    out[p]          = d[i]     / 255;
+    out[p + area]   = d[i + 1] / 255;
+    out[p + area*2] = d[i + 2] / 255;
+  }
+  return new ort.Tensor("float32", out, [1, 3, SIZE, SIZE]);
+}
+
+/* ---------- NMS ---------- */
+function iou(a, b){
+  const x1 = Math.max(a[0], b[0]), y1 = Math.max(a[1], b[1]);
+  const x2 = Math.min(a[2], b[2]), y2 = Math.min(a[3], b[3]);
+  const inter = Math.max(0, x2-x1) * Math.max(0, y2-y1);
+  const ua = (a[2]-a[0])*(a[3]-a[1]) + (b[2]-b[0])*(b[3]-b[1]) - inter;
+  return ua > 0 ? inter/ua : 0;
+}
+function nms(boxes){
+  boxes.sort((a,b) => b.conf - a.conf);
+  const keep = [];
+  for (const b of boxes){
+    if (keep.every(k => k.cls !== b.cls || iou(k.xyxy, b.xyxy) < IOU_NMS)) keep.push(b);
+  }
+  return keep;
+}
+
+/* ---------- decode [1, 4+nc, N] ---------- */
+function decode(out, lb, imgW, imgH){
+  const nc = out.dims[1] - 4, N = out.dims[2], data = out.data;
+  const found = [];
+  for (let a = 0; a < N; a++){
+    let best = 0, bi = -1;
+    for (let c = 0; c < nc; c++){
+      const v = data[(4+c)*N + a];
+      if (v > best){ best = v; bi = c; }
+    }
+    if (best < CONF) continue;
+    const cx = data[a], cy = data[N + a], w = data[2*N + a], h = data[3*N + a];
+    const x1 = (cx - w/2 - lb.padX) / lb.scale;
+    const y1 = (cy - h/2 - lb.padY) / lb.scale;
+    const x2 = (cx + w/2 - lb.padX) / lb.scale;
+    const y2 = (cy + h/2 - lb.padY) / lb.scale;
+    found.push({ cls: bi, conf: best,
+      xyxy: [Math.max(0,x1), Math.max(0,y1), Math.min(imgW,x2), Math.min(imgH,y2)] });
+  }
+  return nms(found);
+}
+
+/* ---------- วาดผล ---------- */
+function draw(img, boxes){
+  cv.width = img.width; cv.height = img.height;
+  cv.style.display = "block";
+  ctx.drawImage(img, 0, 0, img.width, img.height);   // ← แสดงรูปที่สแกน
+  const lw = Math.max(2, img.width/260);
+  ctx.lineWidth = lw;
+  ctx.font = `600 ${Math.max(13, img.width/38)}px system-ui, sans-serif`;
+  ctx.textBaseline = "top";
+  for (const b of boxes){
+    const col = b.conf >= 0.75 ? "#22C55E" : b.conf >= 0.5 ? "#F59E0B" : "#EF4444";
+    ctx.strokeStyle = col;
+    ctx.strokeRect(b.xyxy[0], b.xyxy[1], b.xyxy[2]-b.xyxy[0], b.xyxy[3]-b.xyxy[1]);
+    const label = `${names[b.cls] || b.cls} ${Math.round(b.conf*100)}%`;
+    const bh = Math.max(20, img.width/34);
+    const y = Math.max(0, b.xyxy[1] - bh);
+    ctx.fillStyle = col;
+    ctx.fillRect(b.xyxy[0], y, ctx.measureText(label).width + 10, bh);
+    ctx.fillStyle = "#04120E";
+    ctx.fillText(label, b.xyxy[0] + 5, y + bh*0.18);
+  }
+}
+
+function renderList(boxes){
+  if (!boxes.length){
+    resEl.innerHTML = `<div class="empty">ไม่พบอะไหล่ที่รู้จัก — ถอยออกหรือถ่ายใหม่ให้ชัดขึ้น</div>`;
+    return;
+  }
+  resEl.innerHTML = boxes.slice(0, 4).map(b => {
+    const pct = Math.round(b.conf*100);
+    const cls = b.conf >= 0.75 ? "ok" : b.conf >= 0.5 ? "md" : "lo";
+    return `<div class="item ${cls}"><span class="nm">${names[b.cls] || ("class "+b.cls)}</span>
+      <span class="pc">${pct}%</span></div>`;
+  }).join("");
+}
+
+/* ---------- ประมวลผล ---------- */
+async function runImage(img){
+  if (busy) return;
+  busy = true; $("btnShot").disabled = true;
+  try {
+    const ses = await ensureModel();
+    setStatus("กำลังตรวจ…");
+    const lb = letterbox(img);
+    const t0 = performance.now();
+    const out = await ses.run({ [ses.inputNames[0]]: toTensor(lb.canvas) });
+    const boxes = decode(out[ses.outputNames[0]], lb, img.width, img.height);
+    const ms = Math.round(performance.now() - t0);
+    draw(img, boxes); renderList(boxes);
+    setStatus(`${boxes.length} ชิ้น · ตรวจ ${ms} ms`);
+  } catch (e) {
+    setStatus("ตรวจไม่สำเร็จ: " + e.message, true);
+  } finally {
+    busy = false; $("btnShot").disabled = false;
+  }
+}
+
+function loadFileToImage(file){
+  return new Promise((res, rej) => {
+    const url = URL.createObjectURL(file);
+    const im = new Image();
+    im.onload = () => { URL.revokeObjectURL(url); res(im); };
+    im.onerror = rej;
+    im.src = url;
+  });
+}
+
+async function runFile(file){
+  setStatus("อ่านรูป…");
+  const img = await loadFileToImage(file);
+  ph.style.display = "none";
+  await runImage(img);
+}
+
+async function shoot(){
+  if (!vid.srcObject || !vid.videoWidth){ pickImage(true); return; }
+  const c = document.createElement("canvas");
+  c.width = vid.videoWidth; c.height = vid.videoHeight;
+  c.getContext("2d").drawImage(vid, 0, 0);
+  const img = new Image();
+  img.onload = () => runImage(img);
+  img.src = c.toDataURL("image/jpeg", 0.92);
+  if (stream){ stream.getTracks().forEach(t => t.stop()); stream = null; }
+  ph.style.display = "none";
+}
+
+$("btnCam").onclick = openCam;
+$("btnShot").onclick = shoot;
+$("btnPick").onclick = () => pickImage(false);
+
+window.__scan = { runFile, runImage, loadFileToImage,
+                  get session(){ return session; }, get names(){ return names; } };
+})();
+</script>
+</body>
+</html>

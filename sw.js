@@ -6,7 +6,7 @@
 //      ทำให้ไฟล์ CSS ของฟอนต์ไม่เคยถูกแคช → ออฟไลน์ฟอนต์หลุด)
 //   4) จำกัดจำนวนไฟล์ในแคช ไม่ให้โตไม่หยุด
 
-const CACHE_NAME = "sparecube-shell-v56";
+const CACHE_NAME = "sparecube-shell-v59";
 
 const APP_SHELL = [
   "./",
@@ -76,6 +76,8 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(req.url);
   if (isLiveData(url)) return;            // ปล่อยผ่านไปเน็ตเวิร์กตามปกติ
+  // โมเดล AI ไฟล์ใหญ่ (12 MB) — ไม่ต้องแคช ลดโอกาสชน quota
+  if (url.pathname.endsWith(".onnx")) return;
   if (url.protocol !== "http:" && url.protocol !== "https:") return;
 
   // ---- หน้าเว็บ (navigation): เน็ตก่อน ถ้าออฟไลน์ค่อยใช้แคช ----

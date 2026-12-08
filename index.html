@@ -282,7 +282,10 @@
     position:fixed; z-index:60; touch-action:none; user-select:none;
     right:16px; bottom:22px;
     display:flex; flex-direction:column; align-items:flex-end; gap:10px;
+    /* ตัวกล่องโปร่งใสมีพื้นที่ 350x280px — ต้องไม่กินการแตะของรายการด้านหลัง */
+    pointer-events:none;
   }
+  #storageWidget .sw-pill{ pointer-events:auto; }
   #storageWidget.dragging .sw-pill{ cursor:grabbing; box-shadow:0 8px 26px rgba(0,0,0,.55); }
   .sw-pill{
     display:flex; align-items:center; gap:9px; cursor:grab;
@@ -1100,7 +1103,7 @@
   }
 
   @media(max-width:600px){
-    .mg-toggle{ font-size:16px; gap:8px; padding-bottom:10px; }
+    .mg-toggle{ font-size:16px; gap:8px; padding:8px 0 12px; min-height:48px; }
     .mg-chev{ font-size:17px; }
   }
   @media (prefers-reduced-motion: reduce){
@@ -4869,6 +4872,11 @@ async function ensureMachine(name){
 }
 
 async function savePart(data){
+  // user เพิ่มอะไหล่ใหม่ได้ แต่แก้ไขของเดิมไม่ได้ (สิทธิ์แก้ = admin)
+  if (data.id && currentRole !== "admin"){
+    showToast("ไม่มีสิทธิ์แก้ไขอะไหล่เดิม — แจ้งผู้ดูแลระบบ");
+    return;
+  }
   saving = true; render();
   try {
     const { id, ...rest } = data;
@@ -4886,6 +4894,10 @@ async function savePart(data){
 }
 
 async function deletePart(id){
+  if (currentRole !== "admin"){
+    showToast("ไม่มีสิทธิ์ลบอะไหล่");
+    return;
+  }
   try {
     await deleteDoc(doc(db, "parts", id));
     editPart = null; render();
@@ -5419,7 +5431,7 @@ function render(){
             ${view === "inventory" ? `<button class="btn btn-ghost" id="btnViewMode" title="สลับมุมมอง: การ์ดเลื่อน / ตาราง" style="padding:8px;"><i class="ti ${invListMode() ? "ti-carousel-horizontal" : "ti-list"}" aria-hidden="true"></i></button>` : ""}
             <button class="btn btn-ghost" id="btnTheme" title="สลับกลางวัน / กลางคืน" style="padding:8px;"><i class="ti ${themeIcon()}" aria-hidden="true"></i></button>
             <button class="btn btn-ghost" id="btnLogout" title="ออกจากระบบ / สลับผู้ใช้" style="padding:8px;"><i class="ti ti-logout" aria-hidden="true"></i></button>
-            ${isAdmin ? `<button class="btn btn-accent" id="btnAdd">+ เพิ่มอะไหล่</button>` : ""}
+            ${(isAdmin || currentRole === "user") ? `<button class="btn btn-accent" id="btnAdd">+ เพิ่มอะไหล่</button>` : ""}
           </div>
         </div>
         ${view === "hub" ? "" : `
@@ -7911,14 +7923,51 @@ async function loadProfile(u){
   }
 }
 
-setPersistence(auth, browserLocalPersistence).catch(() => {});
+const persistenceReady = setPersistence(auth, browserLocalPersistence).catch(() => {});
 
-/* จบ flow แบบ redirect (กลับมาจากหน้า Google) — ถ้าพลาดให้โชว์สาเหตุจริง */
-getRedirectResult(auth).catch((e) => {
-  authBusy = false;
-  authError = friendlyAuthError(e);
-  render();
+/* จบ flow แบบ redirect (กลับมาจากหน้า Google)
+   ⚠️ ต้อง "ใช้ผลลัพธ์ที่สำเร็จ" ด้วย ไม่ใช่แค่จับ error
+   เพราะใน PWA ที่ถูก kill ระหว่างล็อกอิน onAuthStateChanged อาจยิง null ไปก่อน
+   แล้วผลลัพธ์จริงมาทีหลัง → เดิมจะค้างที่หน้า login ตลอด */
+let redirectHandled = false;
+persistenceReady.then(async () => {
+  try {
+    const res = await getRedirectResult(auth);
+    redirectHandled = true;
+    if (res && res.user){
+      authUser = res.user;
+      authBusy = false;
+      if (!userProfile) await loadProfile(authUser);
+      if (userProfile) attachDataListeners();
+      authReady = true;
+      lastRenderedView = null;
+      render();
+      return;
+    }
+  } catch (e) {
+    redirectHandled = true;
+    authBusy = false;
+    authError = friendlyAuthError(e);
+    render();
+  }
 });
+
+/* กลับเข้าแอปจาก PWA/แท็บที่ถูกพักไว้ — ตรวจสถานะซ้ำอีกรอบ
+   (เคส: กดล็อกอิน → ระบบพาไป Google → กลับมาแล้วขึ้นหน้า login) */
+async function recheckAuth(){
+  if (authUser || !authReady) return;
+  try { if (typeof auth.authStateReady === "function") await auth.authStateReady(); } catch {}
+  if (!auth.currentUser) return;
+  authUser = auth.currentUser;
+  authBusy = false;
+  if (!userProfile) await loadProfile(authUser);
+  if (userProfile) attachDataListeners();
+  lastRenderedView = null;
+  render();
+}
+addEventListener("pageshow", () => { setTimeout(recheckAuth, 250); setTimeout(recheckAuth, 1500); });
+addEventListener("focus", () => setTimeout(recheckAuth, 300));
+document.addEventListener("visibilitychange", () => { if (!document.hidden) setTimeout(recheckAuth, 400); });
 
 onAuthStateChanged(auth, async (u) => {
   authUser = u || null;

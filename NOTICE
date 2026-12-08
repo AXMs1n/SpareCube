@@ -1,0 +1,40 @@
+SpareCube
+Copyright (C) 2025-2026 Jakkrit
+
+ไฟล์ในโปรเจกต์นี้อยู่ภายใต้ GNU Affero General Public License v3.0 (AGPL-3.0)
+ดูข้อความสัญญาณฉบับเต็มได้ที่ไฟล์ LICENSE
+
+------------------------------------------------------------------
+Third-party components
+------------------------------------------------------------------
+
+1) Ultralytics YOLOv8 / YOLO models
+   - License : GNU Affero General Public License v3.0 (AGPL-3.0)
+   - Source  : https://github.com/ultralytics/ultralytics
+   - Used for: training the spare-parts detection model and exporting ONNX
+   - Model artefacts in this repository (models/parts.onnx, best.pt) are
+     derived works of Ultralytics YOLO and fall under the same license.
+   - Training scripts: split.py, check_labels.py, live_cam.py, server.py
+
+2) ONNX Runtime Web
+   - License : MIT
+   - Source  : https://github.com/microsoft/onnxruntime
+
+3) Firebase JS SDK / Google Sign-In
+   - License : Apache-2.0
+   - Source  : https://github.com/firebase/firebase-js-sdk
+
+4) Tabler Icons, Chart.js, SheetJS (xlsx), TensorFlow.js
+   - MIT / Apache-2.0 — see each project's repository
+
+------------------------------------------------------------------
+Note on use
+------------------------------------------------------------------
+
+This repository is published as source-available open source so that the
+AGPL-3.0 conditions are met: anyone who interacts with this application
+over a network can obtain its complete corresponding source code here.
+
+Any redistribution, closed-source deployment, or commercial offering that
+is not accompanied by full source must instead obtain an Ultralytics
+Enterprise License for the YOLO components.
